@@ -104,6 +104,8 @@ when re-running the command for the same event.`,
 			}
 			subject := event.Subject(code)
 
+			log.Printf("publishing to subject: %s", subject)
+
 			h := nats.Header{}
 			h.Set("schema-name", o.schemaName)
 			h.Set("schema-version", event.SchemaVersion)
