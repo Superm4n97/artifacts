@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	guuid "github.com/google/uuid"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -256,15 +257,22 @@ func (e *env) conn(account, user nkeys.KeyPair) *nats.Conn {
 	return nc
 }
 
-// platform answers requests on subject with header, and hands each request to the test.
-func (e *env) platform(subject string, header nats.Header) chan *nats.Msg {
+// platform answers requests on subject, and hands each request to the test. The i-th
+// request gets headers[i], every later one the last; no headers means a plain answer.
+func (e *env) platform(subject string, headers ...nats.Header) chan *nats.Msg {
 	e.t.Helper()
+	if len(headers) == 0 {
+		headers = []nats.Header{nil}
+	}
 	user, _ := mustKey(e.t, nkeys.CreateUser)
 	nc := e.conn(e.appAcc, user)
-	got := make(chan *nats.Msg, 4)
+	got := make(chan *nats.Msg, 16)
+	var n int
 	if _, err := nc.Subscribe(subject, func(m *nats.Msg) {
+		h := headers[min(n, len(headers)-1)]
+		n++
 		got <- m
-		_ = m.RespondMsg(&nats.Msg{Header: header, Data: []byte("{}")})
+		_ = m.RespondMsg(&nats.Msg{Header: h, Data: []byte("{}")})
 	}); err != nil {
 		e.t.Fatal(err)
 	}
@@ -323,6 +331,23 @@ func publishArgs(dir string) []string {
 	}
 }
 
+// drain returns every request the platform got, waiting briefly for stragglers.
+func drain(got chan *nats.Msg) []*nats.Msg {
+	var msgs []*nats.Msg
+	for {
+		select {
+		case m := <-got:
+			msgs = append(msgs, m)
+		case <-time.After(300 * time.Millisecond):
+			return msgs
+		}
+	}
+}
+
+func serviceErr(code, desc string) nats.Header {
+	return nats.Header{"Nats-Service-Error-Code": []string{code}, "Nats-Service-Error": []string{desc}}
+}
+
 func recv(t *testing.T, got chan *nats.Msg) *nats.Msg {
 	t.Helper()
 	select {
@@ -362,8 +387,11 @@ func TestPublish(t *testing.T) {
 	}
 	m := recv(t, got)
 
-	if m.Header.Get("Nats-Msg-Id") == "" {
-		t.Error("no Nats-Msg-Id header")
+	if id, err := guuid.Parse(m.Header.Get("Nats-Msg-Id")); err != nil || id.Version() != 7 {
+		t.Errorf("Nats-Msg-Id = %q, want a UUIDv7 (%v)", m.Header.Get("Nats-Msg-Id"), err)
+	}
+	if v := m.Header.Get("schema-name"); v != "backup.session" {
+		t.Errorf("schema-name = %q", v)
 	}
 	if v := m.Header.Get("schema-version"); v != "v1" {
 		t.Errorf("schema-version = %q", v)
@@ -421,13 +449,13 @@ func TestPublishUsesServerCode(t *testing.T) {
 
 func TestPublishRefusedByPlatform(t *testing.T) {
 	e := start(t, grant{})
-	e.platform(code+".backup.events", nats.Header{
-		"Nats-Service-Error-Code": []string{"422"},
-		"Nats-Service-Error":      []string{"the message does not match its schema"},
-	})
-	r := run(t, publishArgs(e.secret(nil))...)
+	got := e.platform(code+".backup.events", serviceErr("422", "the message does not match its schema"))
+	r := run(t, append(publishArgs(e.secret(nil)), "--retry-wait", "10ms")...)
 	if exitCode(r.err) != 1 {
 		t.Fatalf("exit = %v, want 1\n%s", r.err, r.stderr)
+	}
+	if n := len(drain(got)); n != 1 {
+		t.Errorf("platform got %d requests, want 1: 422 is not retried", n)
 	}
 	if !strings.Contains(r.stderr, "platform refused the event: 422 the message does not match its schema") {
 		t.Errorf("stderr:\n%s", r.stderr)
@@ -437,23 +465,66 @@ func TestPublishRefusedByPlatform(t *testing.T) {
 	}
 }
 
-// AGENT_KIND=restore publishes on <code>.restore.events, which the grant does not allow.
+// A grant of <code>.restore.events does not allow <code>.backup.events. A permissions
+// violation is not retried.
 func TestPublishOutsideGrant(t *testing.T) {
-	e := start(t, grant{})
-	r := run(t, publishArgs(e.secret(map[string]string{"AGENT_KIND": "restore"}))...)
+	e := start(t, grant{kind: "restore"})
+	r := run(t, append(publishArgs(e.secret(nil)), "--retry-wait", "10ms")...)
 	if exitCode(r.err) != 1 {
 		t.Fatalf("exit = %v, want 1\n%s", r.err, r.stderr)
 	}
 	if !strings.Contains(strings.ToLower(r.stderr), "permissions violation") {
 		t.Errorf("want permissions violation:\n%s", r.stderr)
 	}
+	if strings.Contains(r.stderr, "retrying") {
+		t.Errorf("permissions violation was retried:\n%s", r.stderr)
+	}
 }
 
 func TestNoPlatform(t *testing.T) {
 	e := start(t, grant{})
-	r := run(t, publishArgs(e.secret(nil))...)
-	if exitCode(r.err) != 1 || !strings.Contains(r.stderr, "no responders") {
-		t.Fatalf("want no responders, got %v\n%s", r.err, r.stderr)
+	r := run(t, append(publishArgs(e.secret(nil)), "--max-attempts", "3", "--retry-wait", "10ms")...)
+	if exitCode(r.err) != 1 || !strings.Contains(r.stderr, "no responders") ||
+		!strings.Contains(r.stderr, "gave up after 3 attempts") {
+		t.Fatalf("want no responders after 3 attempts, got %v\n%s", r.err, r.stderr)
+	}
+}
+
+// 503 and 429 are retried with the same Nats-Msg-Id and body until the platform saves it.
+func TestPublishRetriesSameMsgID(t *testing.T) {
+	e := start(t, grant{})
+	got := e.platform(code+".backup.events",
+		serviceErr("503", "unavailable"), serviceErr("429", "slow down"), nil)
+	r := run(t, append(publishArgs(e.secret(nil)), "--retry-wait", "10ms")...)
+	if r.err != nil {
+		t.Fatalf("publish: %v\n%s", r.err, r.stderr)
+	}
+	msgs := drain(got)
+	if len(msgs) != 3 {
+		t.Fatalf("platform got %d requests, want 3\n%s", len(msgs), r.stderr)
+	}
+	for _, m := range msgs[1:] {
+		if m.Header.Get("Nats-Msg-Id") != msgs[0].Header.Get("Nats-Msg-Id") || string(m.Data) != string(msgs[0].Data) {
+			t.Errorf("retry differs: %v %s vs %v %s", m.Header, m.Data, msgs[0].Header, msgs[0].Data)
+		}
+	}
+	if strings.Count(r.stderr, "retrying in") != 2 {
+		t.Errorf("want 2 retries logged:\n%s", r.stderr)
+	}
+}
+
+// --msg-id and --schema-name reach the headers, so a re-run can resend the same event.
+func TestPublishMsgIDAndSchemaName(t *testing.T) {
+	const id = "0196f3a2-7c1e-7000-8000-000000000001"
+	e := start(t, grant{})
+	got := e.platform(code + ".backup.events")
+	r := run(t, append(publishArgs(e.secret(nil)), "--msg-id", id, "--schema-name", "backup.snapshot")...)
+	if r.err != nil {
+		t.Fatalf("publish: %v\n%s", r.err, r.stderr)
+	}
+	m := recv(t, got)
+	if m.Header.Get("Nats-Msg-Id") != id || m.Header.Get("schema-name") != "backup.snapshot" {
+		t.Fatalf("headers = %v", m.Header)
 	}
 }
 

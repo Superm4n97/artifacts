@@ -16,10 +16,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
@@ -127,6 +129,13 @@ func secretDir(t *testing.T, s *server.Server, caPEM []byte, token string) strin
 // platform subscribes as the ingress would and answers each event with header.
 func platform(t *testing.T, s *server.Server, caPEM []byte, header nats.Header) chan *nats.Msg {
 	t.Helper()
+	return platformSeq(t, s, caPEM, header)
+}
+
+// platformSeq answers the i-th event with headers[i], and every later one with the last.
+func platformSeq(t *testing.T, s *server.Server, caPEM []byte, headers ...nats.Header) chan *nats.Msg {
+	t.Helper()
+	var n int
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caPEM)
 	nc, err := nats.Connect(s.ClientURL(), nats.Token(testToken),
@@ -135,10 +144,12 @@ func platform(t *testing.T, s *server.Server, caPEM []byte, header nats.Header) 
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	got := make(chan *nats.Msg, 4)
-	_, err = nc.Subscribe(event.Subject(testCode, "backup"), func(m *nats.Msg) {
+	got := make(chan *nats.Msg, 16)
+	_, err = nc.Subscribe(event.Subject(testCode), func(m *nats.Msg) {
+		h := headers[min(n, len(headers)-1)]
+		n++
 		got <- m
-		_ = m.RespondMsg(&nats.Msg{Header: header, Data: []byte("{}")})
+		_ = m.RespondMsg(&nats.Msg{Header: h, Data: []byte("{}")})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -147,6 +158,32 @@ func platform(t *testing.T, s *server.Server, caPEM []byte, header nats.Header) 
 		t.Fatal(err)
 	}
 	return got
+}
+
+// noSleep replaces sleep and returns the waits the command asked for.
+func noSleep(t *testing.T) *[]time.Duration {
+	t.Helper()
+	var waits []time.Duration
+	sleep = func(d time.Duration) { waits = append(waits, d) }
+	t.Cleanup(func() { sleep = time.Sleep })
+	return &waits
+}
+
+// drain returns every message the platform got, waiting briefly for stragglers.
+func drain(got chan *nats.Msg) []*nats.Msg {
+	var msgs []*nats.Msg
+	for {
+		select {
+		case m := <-got:
+			msgs = append(msgs, m)
+		case <-time.After(200 * time.Millisecond):
+			return msgs
+		}
+	}
+}
+
+func serviceErr(code, desc string) nats.Header {
+	return nats.Header{"Nats-Service-Error-Code": []string{code}, "Nats-Service-Error": []string{desc}}
 }
 
 func run(args ...string) (string, error) {
@@ -182,8 +219,15 @@ func TestPublish(t *testing.T) {
 	if m.Subject != testCode+".backup.events" {
 		t.Errorf("subject = %q", m.Subject)
 	}
-	if m.Header.Get("Nats-Msg-Id") == "" {
-		t.Error("no Nats-Msg-Id header")
+	id, err := uuid.Parse(m.Header.Get("Nats-Msg-Id"))
+	if err != nil || id.Version() != 7 {
+		t.Errorf("Nats-Msg-Id = %q, want a UUIDv7 (%v)", m.Header.Get("Nats-Msg-Id"), err)
+	}
+	if got := m.Header.Get("schema-name"); got != "backup.session" {
+		t.Errorf("schema-name = %q", got)
+	}
+	if got := m.Header.Get("schema-version"); got != "v1" {
+		t.Errorf("schema-version = %q", got)
 	}
 	var ev event.Backup
 	if err := json.Unmarshal(m.Data, &ev); err != nil {
@@ -202,26 +246,107 @@ func TestPublish(t *testing.T) {
 }
 
 func TestPublishRefused(t *testing.T) {
+	for _, code := range []string{"400", "422", "500"} {
+		t.Run(code, func(t *testing.T) {
+			waits := noSleep(t)
+			s, caPEM := startServer(t)
+			got := platform(t, s, caPEM, serviceErr(code, "the message does not match its schema"))
+			dir := secretDir(t, s, caPEM, testToken)
+
+			_, err := run(append([]string{"publish", "--secret-dir", dir, "--timeout", "3s"}, publishArgs...)...)
+			var se *agent.ServiceError
+			if err == nil || !asServiceError(err, &se) || se.Code != code {
+				t.Fatalf("want %s ServiceError, got %v", code, err)
+			}
+			if n := len(drain(got)); n != 1 {
+				t.Errorf("platform got %d events, want 1 (no retry)", n)
+			}
+			if len(*waits) != 0 {
+				t.Errorf("waited %v, want no retry", *waits)
+			}
+		})
+	}
+}
+
+func TestPublishRetries(t *testing.T) {
+	for _, code := range []string{"429", "503"} {
+		t.Run(code, func(t *testing.T) {
+			waits := noSleep(t)
+			s, caPEM := startServer(t)
+			got := platformSeq(t, s, caPEM, serviceErr(code, "try later"), serviceErr(code, "try later"), nil)
+			dir := secretDir(t, s, caPEM, testToken)
+
+			out, err := run(append([]string{"publish", "--secret-dir", dir, "--timeout", "3s"}, publishArgs...)...)
+			if err != nil {
+				t.Fatalf("publish: %v\n%s", err, out)
+			}
+			msgs := drain(got)
+			if len(msgs) != 3 {
+				t.Fatalf("platform got %d events, want 3", len(msgs))
+			}
+			for _, m := range msgs[1:] {
+				if m.Header.Get("Nats-Msg-Id") != msgs[0].Header.Get("Nats-Msg-Id") {
+					t.Errorf("retry Nats-Msg-Id %q != first %q", m.Header.Get("Nats-Msg-Id"), msgs[0].Header.Get("Nats-Msg-Id"))
+				}
+				if string(m.Data) != string(msgs[0].Data) {
+					t.Errorf("retry body changed:\n%s\n%s", m.Data, msgs[0].Data)
+				}
+			}
+			if want := []time.Duration{2 * time.Second, 4 * time.Second}; !slices.Equal(*waits, want) {
+				t.Errorf("waits = %v, want %v", *waits, want)
+			}
+		})
+	}
+}
+
+func TestPublishGivesUp(t *testing.T) {
+	waits := noSleep(t)
 	s, caPEM := startServer(t)
-	platform(t, s, caPEM, nats.Header{
-		"Nats-Service-Error-Code": []string{"422"},
-		"Nats-Service-Error":      []string{"the message does not match its schema"},
-	})
+	got := platform(t, s, caPEM, serviceErr("503", "unavailable"))
 	dir := secretDir(t, s, caPEM, testToken)
 
-	_, err := run(append([]string{"publish", "--secret-dir", dir, "--timeout", "3s"}, publishArgs...)...)
+	_, err := run(append([]string{"publish", "--secret-dir", dir, "--timeout", "3s",
+		"--max-attempts", "7", "--retry-wait", "5s"}, publishArgs...)...)
 	var se *agent.ServiceError
-	if err == nil || !asServiceError(err, &se) || se.Code != "422" {
-		t.Fatalf("want 422 ServiceError, got %v", err)
+	if err == nil || !asServiceError(err, &se) || se.Code != "503" || !strings.Contains(err.Error(), "gave up after 7 attempts") {
+		t.Fatalf("want to give up on 503 after 7 attempts, got %v", err)
+	}
+	if n := len(drain(got)); n != 7 {
+		t.Errorf("platform got %d events, want 7", n)
+	}
+	want := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second}
+	if !slices.Equal(*waits, want) {
+		t.Errorf("waits = %v, want %v", *waits, want)
+	}
+}
+
+func TestPublishFlagsReachHeaders(t *testing.T) {
+	s, caPEM := startServer(t)
+	got := platform(t, s, caPEM, nil)
+	dir := secretDir(t, s, caPEM, testToken)
+	const id = "0196f3a2-7c1e-7000-8000-000000000001"
+
+	out, err := run(append([]string{"publish", "--secret-dir", dir, "--timeout", "3s",
+		"--schema-name", "backup.restore", "--msg-id", id}, publishArgs...)...)
+	if err != nil {
+		t.Fatalf("publish: %v\n%s", err, out)
+	}
+	m := drain(got)[0]
+	if m.Header.Get("schema-name") != "backup.restore" || m.Header.Get("Nats-Msg-Id") != id {
+		t.Fatalf("headers = %v", m.Header)
 	}
 }
 
 func TestPublishNoResponders(t *testing.T) {
+	waits := noSleep(t)
 	s, caPEM := startServer(t)
 	dir := secretDir(t, s, caPEM, testToken)
-	_, err := run(append([]string{"publish", "--secret-dir", dir, "--timeout", "2s"}, publishArgs...)...)
-	if err == nil || !strings.Contains(err.Error(), "no responders") {
-		t.Fatalf("want no responders, got %v", err)
+	_, err := run(append([]string{"publish", "--secret-dir", dir, "--timeout", "2s", "--max-attempts", "3"}, publishArgs...)...)
+	if err == nil || !errors.Is(err, nats.ErrNoResponders) || !strings.Contains(err.Error(), "gave up after 3 attempts") {
+		t.Fatalf("want no responders after 3 attempts, got %v", err)
+	}
+	if len(*waits) != 2 {
+		t.Errorf("waits = %v, want 2 retries", *waits)
 	}
 }
 
@@ -265,6 +390,14 @@ func TestPublishFlags(t *testing.T) {
 			"unknown flag: --asJSON"},
 		{"no positional args", append([]string{"publish", "extra"}, publishArgs...),
 			`unknown command "extra"`},
+		{"bad schema-name", append([]string{"publish", "--secret-dir", dir, "--schema-name", "backup"}, publishArgs...),
+			`schema-name "backup" is not one of: backup.session, backup.restore, backup.snapshot`},
+		{"bad msg-id", append([]string{"publish", "--secret-dir", dir, "--msg-id", "not-a-uuid"}, publishArgs...),
+			`msg-id "not-a-uuid" is not a UUID`},
+		{"zero attempts", append([]string{"publish", "--secret-dir", dir, "--max-attempts", "0"}, publishArgs...),
+			"max-attempts must be at least 1"},
+		{"negative retry-wait", append([]string{"publish", "--secret-dir", dir, "--retry-wait", "-1s"}, publishArgs...),
+			"retry-wait must not be negative"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := run(tc.args...)

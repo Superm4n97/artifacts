@@ -5,6 +5,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -177,7 +178,7 @@ func (c *Client) Request(subject string, data []byte, header nats.Header) (*nats
 	msg := &nats.Msg{Subject: subject, Data: data, Header: header}
 	reply, err := c.nc.RequestMsg(msg, c.timeout)
 	if err != nil {
-		if last := c.nc.LastError(); last != nil {
+		if last := c.nc.LastError(); last != nil && errors.Is(last, nats.ErrPermissionViolation) {
 			return nil, fmt.Errorf("request %s: %w", subject, last)
 		}
 		return nil, fmt.Errorf("request %s: %w", subject, err)
@@ -186,4 +187,21 @@ func (c *Client) Request(subject string, data []byte, header nats.Header) (*nats
 		return reply, &ServiceError{Code: code, Description: reply.Header.Get("Nats-Service-Error")}
 	}
 	return reply, nil
+}
+
+// Retryable reports whether sending the same event again can succeed:
+//
+//   - 429 (sending too fast), 503 (platform can't save it now), a timeout or no
+//     responders: yes, retry later with the same Nats-Msg-Id.
+//   - 400 or 422 (the message is wrong), any other refusal, a permissions violation, or
+//     anything else: no.
+func Retryable(err error) bool {
+	if err == nil || errors.Is(err, nats.ErrPermissionViolation) {
+		return false
+	}
+	var se *ServiceError
+	if errors.As(err, &se) {
+		return se.Code == "429" || se.Code == "503"
+	}
+	return errors.Is(err, nats.ErrTimeout) || errors.Is(err, nats.ErrNoResponders)
 }

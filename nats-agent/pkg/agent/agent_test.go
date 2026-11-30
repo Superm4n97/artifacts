@@ -1,11 +1,15 @@
 package agent
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go"
 )
 
 func writeSecret(t *testing.T, kv map[string]string) string {
@@ -127,5 +131,32 @@ func TestServiceError(t *testing.T) {
 	e := &ServiceError{Code: "422", Description: "the message does not match its schema"}
 	if got := e.Error(); got != "platform refused the event: 422 the message does not match its schema" {
 		t.Fatalf("Error() = %q", got)
+	}
+}
+
+func TestRetryable(t *testing.T) {
+	wrap := func(err error) error { return fmt.Errorf("request x.backup.events: %w", err) }
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"400", &ServiceError{Code: "400"}, false},
+		{"422", wrap(&ServiceError{Code: "422"}), false},
+		{"429", wrap(&ServiceError{Code: "429"}), true},
+		{"503", wrap(&ServiceError{Code: "503"}), true},
+		{"500", &ServiceError{Code: "500"}, false},
+		{"timeout", wrap(nats.ErrTimeout), true},
+		{"no responders", wrap(nats.ErrNoResponders), true},
+		{"permissions violation", wrap(fmt.Errorf("%w: publish to x", nats.ErrPermissionViolation)), false},
+		{"connection closed", wrap(nats.ErrConnectionClosed), false},
+		{"other", errors.New("boom"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Retryable(tc.err); got != tc.want {
+				t.Fatalf("Retryable(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

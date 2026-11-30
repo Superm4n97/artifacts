@@ -69,6 +69,30 @@ func NewBackup(in Input, kind, uuid string, now time.Time) (Backup, error) {
 	}, nil
 }
 
-// Subject is where an agent of this kind sends events: <code>.<kind>.events. The server
-// grants a backup agent <code>.backup.events, and refuses a subject without the code.
-func Subject(code, kind string) string { return code + "." + kind + ".events" }
+// Subject is where an agent sends backup events: <code>.backup.events. The server
+// refuses a subject without the agent's code.
+func Subject(code string) string { return code + ".backup.events" }
+
+// Schema names tell the platform how to read the message body. They go in the
+// schema-name header.
+const (
+	SchemaSession  = "backup.session"
+	SchemaRestore  = "backup.restore"
+	SchemaSnapshot = "backup.snapshot"
+
+	// SchemaVersion goes in the schema-version header.
+	SchemaVersion = "v1"
+)
+
+// SchemaNames lists the accepted schema-name values.
+var SchemaNames = []string{SchemaSession, SchemaRestore, SchemaSnapshot}
+
+// ValidateSchemaName reports whether name is one of SchemaNames.
+func ValidateSchemaName(name string) error {
+	for _, n := range SchemaNames {
+		if name == n {
+			return nil
+		}
+	}
+	return fmt.Errorf("schema-name %q is not one of: %s", name, strings.Join(SchemaNames, ", "))
+}

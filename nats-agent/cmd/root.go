@@ -19,7 +19,7 @@ func NewRootCmd() *cobra.Command {
 	}
 	root.PersistentFlags().String("secret-dir", "/etc/nats-agent",
 		"directory where the agent Secret is mounted (NATS_URLS, NATS_TENANT, NATS_TOKEN, NATS_SENTINEL, AGENT_KIND, AGENT_UUID, ca.cert|ca.crt)")
-	root.PersistentFlags().Duration("timeout", 10*time.Second, "connect and request timeout")
+	root.PersistentFlags().Duration("timeout", 5*time.Second, "connect timeout, and how long each request waits for the answer")
 
 	root.AddCommand(newPublishCmd(), newWhoamiCmd())
 	return root

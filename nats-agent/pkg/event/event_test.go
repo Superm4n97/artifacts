@@ -60,7 +60,20 @@ func TestNewBackupErrors(t *testing.T) {
 }
 
 func TestSubject(t *testing.T) {
-	if got := Subject("abc", "backup"); got != "abc.backup.events" {
+	if got := Subject("abc"); got != "abc.backup.events" {
 		t.Fatalf("Subject = %q", got)
+	}
+}
+
+func TestValidateSchemaName(t *testing.T) {
+	for _, n := range []string{"backup.session", "backup.restore", "backup.snapshot"} {
+		if err := ValidateSchemaName(n); err != nil {
+			t.Errorf("ValidateSchemaName(%q) = %v", n, err)
+		}
+	}
+	for _, n := range []string{"", "backup", "Backup.Session", "backup.sessions"} {
+		if err := ValidateSchemaName(n); err == nil || !strings.Contains(err.Error(), "is not one of") {
+			t.Errorf("ValidateSchemaName(%q) = %v, want error", n, err)
+		}
 	}
 }
