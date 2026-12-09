@@ -34,7 +34,7 @@ spec:
                 --message "$MESSAGE"
           env:
             - name: NATS_AGENT_VERSION
-              value: v0.1.0
+              value: v0.0.1
             - name: BACKUP_SESSION_NAME
               value: bs-1
             - name: BACKUP_SESSION_NAMESPACE

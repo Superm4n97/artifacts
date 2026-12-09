@@ -1,0 +1,6 @@
+apiVersion: v2
+name: acp-backup-preset
+description: KubeStash backup presets for ACP - BackupStorage, RetentionPolicy and NATS notification hook
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

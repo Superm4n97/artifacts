@@ -1,0 +1,21 @@
+{{- with .Values.retentionPolicy }}
+{{- if .enabled }}
+apiVersion: storage.kubestash.com/v1alpha1
+kind: RetentionPolicy
+metadata:
+  name: {{ .name }}
+  namespace: {{ $.Values.namespace }}
+  labels:
+    {{- include "acp-backup-preset.labels" $ | nindent 4 }}
+spec:
+  maxRetentionPeriod: {{ .maxRetentionPeriod }}
+  successfulSnapshots:
+    {{- toYaml .successfulSnapshots | nindent 4 }}
+  failedSnapshots:
+    {{- toYaml .failedSnapshots | nindent 4 }}
+  usagePolicy:
+    allowedNamespaces:
+      from: {{ .allowedNamespacesFrom }}
+  default: {{ .default }}
+{{- end }}
+{{- end }}

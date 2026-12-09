@@ -1,0 +1,23 @@
+{{- with .Values.storage.backupStorage }}
+apiVersion: storage.kubestash.com/v1alpha1
+kind: BackupStorage
+metadata:
+  name: {{ .name }}
+  namespace: {{ $.Values.namespace }}
+  labels:
+    {{- include "acp-backup-preset.labels" $ | nindent 4 }}
+spec:
+  storage:
+    provider: {{ .provider }}
+    s3:
+      endpoint: {{ .s3.endpoint }}
+      bucket: {{ .s3.bucket }}
+      prefix: {{ .s3.prefix }}
+      region: {{ .s3.region }}
+      secretName: {{ $.Values.storage.secret.name }}
+  default: {{ .default }}
+  usagePolicy:
+    allowedNamespaces:
+      from: {{ .allowedNamespacesFrom }}
+  deletionPolicy: {{ .deletionPolicy }}
+{{- end }}

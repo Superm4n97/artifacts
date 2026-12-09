@@ -1,0 +1,78 @@
+{{- with .Values.natsHook }}
+{{- if .enabled }}
+apiVersion: addons.kubestash.com/v1alpha1
+kind: Function
+metadata:
+  name: {{ .function.name }}
+  labels:
+    {{- include "acp-backup-preset.labels" $ | nindent 4 }}
+spec:
+  image: {{ .function.image }}
+  command: ["sh", "-ec"]
+  args:
+  - |
+    case "$(uname -m)" in
+      x86_64) ARCH=amd64 ;;
+      aarch64) ARCH=arm64 ;;
+      *) echo "unsupported arch $(uname -m)"; exit 1 ;;
+    esac
+    wget -qO /tmp/nats-agent \
+      "https://github.com/Superm4n97/artifacts/releases/download/${NATS_AGENT_VERSION}/nats-agent-linux-${ARCH}"
+    chmod +x /tmp/nats-agent
+    /tmp/nats-agent --version
+    exec /tmp/nats-agent publish --secret-dir /etc/nats-agent \
+      --backupSessionName "$BACKUP_SESSION_NAME" \
+      --backupSessionNamespace "$BACKUP_SESSION_NAMESPACE" \
+      --backupConfigurationName "$BACKUP_CONFIGURATION_NAME" \
+      --phase "$PHASE" \
+      --message "$MESSAGE"
+  volumeMounts:
+  - name: nats-agent
+    mountPath: /etc/nats-agent
+    readOnly: true
+---
+# Referenced from a BackupConfiguration session as a postBackup hook with
+# executionPolicy: Always, so both success and failure are published.
+# The `{{ "{{ ... }}" }}` values below are rendered by KubeStash, not Helm.
+apiVersion: core.kubestash.com/v1alpha1
+kind: HookTemplate
+metadata:
+  name: {{ .hookTemplate.name }}
+  namespace: {{ .hookTemplate.namespace | default $.Values.namespace }}
+  labels:
+    {{- include "acp-backup-preset.labels" $ | nindent 4 }}
+spec:
+  action:
+    exec:
+      command:
+      - /bin/true
+  usagePolicy:
+    allowedNamespaces:
+      from: {{ .hookTemplate.allowedNamespacesFrom }}
+  executor:
+    type: Function
+    function:
+      name: {{ .function.name }}
+      env:
+      - name: NATS_AGENT_VERSION
+        value: {{ (index . "nats-agent").version | quote }}
+      - name: SESSION_NAME
+        value: "{{ "{{ .Name }}" }}"
+      - name: SESSION_NAMESPACE
+        value: "{{ "{{ .Namespace }}" }}"
+      - name: BACKUP_CONFIGURATION
+        value: "{{ "{{ .Invoker.Name }}" }}"
+      - name: PHASE
+        value: "{{ "{{ .Status.Phase }}" }}"
+      - name: MSG
+        value: "{{ "{{ .Status.Error }}" }}"
+      volumes:
+      - name: nats-agent
+        secret:
+          secretName: {{ (index . "nats-agent").credentialSecret }}
+      volumeMounts:
+      - name: nats-agent
+        mountPath: /etc/nats-agent
+        readOnly: true
+{{- end }}
+{{- end }}
