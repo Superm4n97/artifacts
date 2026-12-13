@@ -1,7 +1,7 @@
 {{- with .Values.natsHook }}
 {{- if .enabled }}
 {{- $credSecret := required "natsHook.nats-agent.credentialSecret is required" (index . "nats-agent").credentialSecret }}
-{{- $credNamespace := .hookTemplate.namespace | default $.Values.namespace }}
+{{- $credNamespace := .hookTemplate.namespace | default $.Release.Namespace }}
 {{- /* lookup returns empty without a cluster (helm template, client dry-run); only enforce when the cluster is reachable */}}
 {{- if (lookup "v1" "Namespace" "" "").items }}
 {{- if not (lookup "v1" "Secret" $credNamespace $credSecret) }}
@@ -46,7 +46,7 @@ apiVersion: core.kubestash.com/v1alpha1
 kind: HookTemplate
 metadata:
   name: {{ .hookTemplate.name }}
-  namespace: {{ .hookTemplate.namespace | default $.Values.namespace }}
+  namespace: {{ .hookTemplate.namespace | default $.Release.Namespace }}
   labels:
     {{- include "acp-backup-preset.labels" $ | nindent 4 }}
 spec:

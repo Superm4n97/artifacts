@@ -1,19 +1,16 @@
-# This namespace is used 
-namespace: cloud-agents
-
 storage:
   # Credential secret used by the BackupStorage.
   secret:
     # Set false to use a pre-existing secret named `storage.secret.name`.
     create: true
-    name: minio-storage-credentials
-    accessKeyId: minioadmin
-    secretAccessKey: minioadmin
+    name: ""
+    accessKeyId: ""
+    secretAccessKey: ""
   backupStorage:
-    name: minio-local
+    name: ""
     provider: s3
     s3:
-      endpoint: http://minio-acp-v2.minio-acp-v2.svc:9000
+      endpoint: ""
       bucket: vm-backups
       prefix: /kubevirt
       region: us-east-1 # MinIO ignores this, but restic wants it set
@@ -42,7 +39,7 @@ natsHook:
     image: nats:2.12.6-alpine
   hookTemplate:
     name: backup-hook-template
-    # namespace defaults to .Values.namespace when empty.
+    # namespace defaults to the release namespace (-n) when empty.
     # the namespace must be the same as the cloud agents nats credential created by ACP
     namespace: cloud-agents
     allowedNamespacesFrom: All

@@ -3,7 +3,7 @@ apiVersion: storage.kubestash.com/v1alpha1
 kind: BackupStorage
 metadata:
   name: {{ .name }}
-  namespace: {{ $.Values.namespace }}
+  namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "acp-backup-preset.labels" $ | nindent 4 }}
 spec:
