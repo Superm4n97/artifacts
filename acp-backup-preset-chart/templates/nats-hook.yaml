@@ -1,5 +1,13 @@
 {{- with .Values.natsHook }}
 {{- if .enabled }}
+{{- $credSecret := required "natsHook.nats-agent.credentialSecret is required" (index . "nats-agent").credentialSecret }}
+{{- $credNamespace := .hookTemplate.namespace | default $.Values.namespace }}
+{{- /* lookup returns empty without a cluster (helm template, client dry-run); only enforce when the cluster is reachable */}}
+{{- if (lookup "v1" "Namespace" "" "").items }}
+{{- if not (lookup "v1" "Secret" $credNamespace $credSecret) }}
+{{- fail (printf "NATS credential secret %q not found in namespace %q" $credSecret $credNamespace) }}
+{{- end }}
+{{- end }}
 apiVersion: addons.kubestash.com/v1alpha1
 kind: Function
 metadata:
@@ -69,7 +77,7 @@ spec:
       volumes:
       - name: nats-agent
         secret:
-          secretName: {{ (index . "nats-agent").credentialSecret }}
+          secretName: {{ $credSecret }}
       volumeMounts:
       - name: nats-agent
         mountPath: /etc/nats-agent

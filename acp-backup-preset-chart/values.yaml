@@ -23,7 +23,7 @@ storage:
 
 retentionPolicy:
   enabled: true
-  name: default
+  name: minio-local-retention
   maxRetentionPeriod: 30d
   successfulSnapshots:
     last: 5
@@ -48,4 +48,12 @@ natsHook:
     allowedNamespacesFrom: All
   nats-agent:
       version: v0.0.1
-      credentialSecret: cloud-agent-backup
+      # REQUIRED. Name of the NATS credential secret. Must already exist in the
+      # hookTemplate namespace; install fails otherwise.
+      credentialSecret: ""
+
+# Secret holding the restic repository encryption password.
+encryptionSecret:
+  name: encrypt-secret
+  # REQUIRED. Install fails if empty. Set via --set encryptionSecret.resticPassword=...
+  resticPassword: ""

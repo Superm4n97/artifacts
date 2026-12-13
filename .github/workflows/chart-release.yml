@@ -1,0 +1,36 @@
+name: acp-backup-preset chart release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+
+      - name: Lint
+        run: |
+          helm lint acp-backup-preset-chart \
+            --set encryptionSecret.resticPassword=lint \
+            --set natsHook.nats-agent.credentialSecret=lint
+
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          helm package acp-backup-preset-chart --version "$VERSION" --app-version "$VERSION"
+          echo "CHART_TGZ=acp-backup-preset-${VERSION}.tgz" >> "$GITHUB_ENV"
+
+      - name: Push to ghcr.io
+        run: |
+          OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "$CHART_TGZ" "oci://ghcr.io/${OWNER}/charts"
